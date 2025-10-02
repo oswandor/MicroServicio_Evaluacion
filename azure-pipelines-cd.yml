@@ -1,0 +1,205 @@
+# CD Pipeline: Despliegue de los manifiestos generados por el CI
+trigger: none
+name: CD-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Referencia al pipeline CI para traer sus artefactos
+resources:
+  pipelines:
+  - pipeline: ci                 # alias local
+    source: azure-pipelines-ci   # <-- NOMBRE EXACTO del pipeline CI (como en tu captura)
+    trigger:
+      branches:
+        include:
+          - develop              # dispara el CD sólo cuando el CI en 'develop' termine OK
+
+# Variable groups (credenciales y parámetros AWS/EKS)
+variables:
+- name: IMAGE_TAG
+  value: $(Build.SourceBranchName)-$(Build.BuildId)
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/develop') }}:
+  - group: DEV
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/release') }}:
+  - group: QA
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/master') }}:
+  - group: PROD
+
+# Grupos por ambiente
+- ${{ if eq(variables['ENVIRONMENT'], 'dev') }}:
+  - group: DEV
+- ${{ if eq(variables['ENVIRONMENT'], 'qa') }}:
+  - group: QA
+- ${{ if eq(variables['ENVIRONMENT'], 'prod') }}:
+  - group: PROD
+
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+- stage: Deploy
+  displayName: Deploy EKS (desde artefactos CI)
+  jobs:
+  - job: DeployJob
+    steps:
+    - checkout: self
+
+    # 1) Descargar artefacto "manifests" del CI
+    - download: ci
+      artifact: manifests
+      displayName: Descargar artefactos del CI (manifests)
+
+    # 2) Herramientas y kubeconfig
+    - script: |
+        echo "Instalar AWS CLI y kubectl"
+        aws --version || (sudo apt-get update -y && sudo apt-get install -y awscli)
+        curl -sSL https://storage.googleapis.com/kubernetes-release/release/$(curl -s https://storage.googleapis.com/kubernetes-release/release/stable.txt)/bin/linux/amd64/kubectl -o kubectl
+        chmod +x kubectl && sudo mv kubectl /usr/local/bin/kubectl
+
+        echo "Configurar kubeconfig"
+        aws eks update-kubeconfig --name $EKS_CLUSTER --region $AWS_REGION
+      displayName: Setup AWS CLI & kubectl
+      env:
+        AWS_ACCOUNT: $(AWS_ACCOUNT)
+        AWS_REGION:  $(AWS_REGION)
+        EKS_CLUSTER: $(EKS_CLUSTER)
+        AWS_ACCESS_KEY_ID:     $(AWS_ACCESS_KEY_ID)
+        AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+        AWS_DEFAULT_REGION:    $(AWS_REGION)
+
+
+    # 3) Aplicar manifiestos
+    - script: |
+        set -e
+        MANI_DIR="$(Pipeline.Workspace)/ci/manifests"
+        echo "Aplicando manifiestos desde: $MANI_DIR"
+        kubectl apply -f "$MANI_DIR/deployment.yaml"
+        kubectl apply -f "$MANI_DIR/service.yaml"
+        kubectl rollout status deployment/demoapi-deployment --timeout=180s
+        kubectl get svc demoapi-service -o wide
+      displayName: Aplicar manifiestos (sin sed)
+      env:
+        AWS_REGION: $(AWS_REGION)
+
+
+    # 4) CloudFront + WAF (demo, WAF mínimo sin reglas) con espera a Deployed
+    - script: |
+        set -euo pipefail
+        echo "Preparando CloudFront + WAF (mínimo)"
+
+        # deps
+        if ! command -v jq >/dev/null 2>&1; then
+          sudo apt-get update -y && sudo apt-get install -y jq
+        fi
+
+        echo "Obteniendo DNS del LoadBalancer"
+        LB_HOST=$(kubectl get svc demoapi-service -n default -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)
+        if [ -z "$LB_HOST" ] || [ "$LB_HOST" = "<no value>" ]; then
+          echo "LoadBalancer aún no disponible" >&2
+          exit 1
+        fi
+        echo "LB_HOST=$LB_HOST"
+
+        PRICE_CLASS=${CLOUDFRONT_PRICE_CLASS:-PriceClass_100}
+
+        # --- Config mínima para crear/actualizar distribución ---
+        jq -n \
+          --arg host "$LB_HOST" \
+          --arg comment "demoapi ${ENVIRONMENT}" \
+          --arg price "$PRICE_CLASS" '
+          {
+            CallerReference: (now|tostring),
+            Comment: $comment,
+            Enabled: true,
+            Origins: {
+              Quantity: 1,
+              Items: [{
+                Id: "alb-origin",
+                DomainName: $host,
+                CustomOriginConfig: {
+                  HTTPPort: 80,
+                  HTTPSPort: 443,
+                  OriginProtocolPolicy: "http-only",
+                  OriginSslProtocols: { Quantity: 1, Items: ["TLSv1.2"] },
+                  OriginReadTimeout: 30,
+                  OriginKeepaliveTimeout: 5
+                }
+              }]
+            },
+            DefaultCacheBehavior: {
+              TargetOriginId: "alb-origin",
+              ViewerProtocolPolicy: "redirect-to-https",
+              AllowedMethods: { Quantity: 2, Items: ["GET","HEAD"], CachedMethods: { Quantity: 2, Items: ["GET","HEAD"] } },
+              Compress: true,
+              ForwardedValues: {
+                QueryString: false,
+                Cookies: { Forward: "none" },
+                Headers: { Quantity: 0 },
+                QueryStringCacheKeys: { Quantity: 0 }
+              },
+              DefaultTTL: 0, MinTTL: 0, MaxTTL: 0
+            },
+            PriceClass: $price,
+            ViewerCertificate: { CloudFrontDefaultCertificate: true }
+          }' > dist-config.json
+
+        # Crear/actualizar distribución
+        CREATED=0
+        if [ -z "${CLOUDFRONT_DIST_ID:-}" ]; then
+          echo "Creando distribución nueva"
+          aws cloudfront create-distribution --distribution-config file://dist-config.json > create-out.json
+          DIST_ID=$(jq -r '.Distribution.Id' create-out.json)
+          DOMAIN=$(jq -r '.Distribution.DomainName' create-out.json)
+          CREATED=1
+          echo "OK: DIST_ID=$DIST_ID DOMAIN=$DOMAIN"
+        else
+          echo "Actualizando distribución existente: $CLOUDFRONT_DIST_ID"
+          aws cloudfront get-distribution-config --id "$CLOUDFRONT_DIST_ID" > dist-get.json
+          ETAG=$(jq -r '.ETag' dist-get.json)
+          jq --arg host "$LB_HOST" '
+            .DistributionConfig.Origins.Items[0].DomainName=$host
+            | .DistributionConfig.DefaultCacheBehavior.ViewerProtocolPolicy="redirect-to-https"
+            | .DistributionConfig.DefaultCacheBehavior.AllowedMethods.Items=["GET","HEAD"]
+            | .DistributionConfig.DefaultCacheBehavior.AllowedMethods.Quantity=2
+            | .DistributionConfig.DefaultCacheBehavior.AllowedMethods.CachedMethods={"Quantity":2,"Items":["GET","HEAD"]}
+            | .DistributionConfig.DefaultCacheBehavior.ForwardedValues.QueryString=false
+            | .DistributionConfig.DefaultCacheBehavior.ForwardedValues.Cookies={"Forward":"none"}
+            | .DistributionConfig.DefaultCacheBehavior.DefaultTTL=0
+            | .DistributionConfig.DefaultCacheBehavior.MinTTL=0
+            | .DistributionConfig.DefaultCacheBehavior.MaxTTL=0
+          ' dist-get.json > dist-final.json
+          jq '.DistributionConfig' dist-final.json > dist-config.json
+          aws cloudfront update-distribution --id "$CLOUDFRONT_DIST_ID" --if-match "$ETAG" --distribution-config file://dist-config.json > update-out.json
+          DIST_ID="$CLOUDFRONT_DIST_ID"
+          DOMAIN=$(jq -r '.Distribution.DomainName' update-out.json || echo "")
+          echo "Distribución actualizada. DOMAIN=$DOMAIN"
+        fi
+
+        # Esperar a que CloudFront quede Deployed (requerido para asociar WAF)
+        echo "Esperando a que la distribución $DIST_ID quede Deployed..."
+        for i in {1..120}; do  # ~20 minutos (120*10s) por si tarda
+          STATUS=$(aws cloudfront get-distribution --id "$DIST_ID" --query 'Distribution.Status' --output text)
+          echo "Status actual: $STATUS"
+          [ "$STATUS" = "Deployed" ] && break
+          sleep 10
+        done
+        if [ "$STATUS" != "Deployed" ]; then
+          echo "La distribución no llegó a Deployed a tiempo." >&2
+          exit 1
+        fi
+
+        # Tomar el ARN real del Distribution (evita errores de formato)
+        DIST_ARN=$(aws cloudfront get-distribution --id "$DIST_ID" --query 'Distribution.ARN' --output text)
+        echo "DIST_ARN=$DIST_ARN"
+
+      displayName: "CloudFront + WAF (mínimo)"
+      env:
+        AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+        AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+        AWS_REGION: $(AWS_REGION)
+        AWS_ACCOUNT: $(AWS_ACCOUNT)
+        CLOUDFRONT_DIST_ID: $(CLOUDFRONT_DIST_ID)
+        CLOUDFRONT_PRICE_CLASS: $(CLOUDFRONT_PRICE_CLASS)
+        ENVIRONMENT: $(ENVIRONMENT)
+        # Opcionales para WAF (puedes ponerlos en Variable Group):
+        WAF_WEB_ACL_ARN: $(WAF_WEB_ACL_ARN)
+        WAF_WEB_ACL_NAME: $(WAF_WEB_ACL_NAME)

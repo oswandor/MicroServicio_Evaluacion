@@ -1,0 +1,65 @@
+# CI Pipeline: Compila, construye y publica imagen Docker + manifiestos k8s
+trigger:
+  branches:
+    include:
+      - develop
+
+
+name: CI-$(Date:yyyyMMdd)$(Rev:.r)
+
+variables:
+- name: IMAGE_TAG
+  value: $(Build.SourceBranchName)-$(Build.BuildId)
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/develop') }}:
+  - group: DEV
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/release') }}:
+  - group: QA
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/master') }}:
+  - group: PROD
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  - stage: BuildAndPackage
+    displayName: Build & Docker
+    jobs:
+      - job: Build
+        steps:
+          - task: Maven@3
+            displayName: Maven Package
+            inputs:
+              mavenPomFile: 'pom.xml'
+              goals: 'package -DskipTests'
+
+          - script: |
+              echo "Logging into ECR" 
+              aws --version || sudo apt-get update -y && sudo apt-get install -y awscli
+              aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com
+              echo "Build image" 
+              IMAGE_URI=$AWS_ACCOUNT.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPO:$IMAGE_TAG
+              docker build -t $IMAGE_URI .
+              docker push $IMAGE_URI
+              echo "##vso[task.setvariable variable=IMAGE_URI]$IMAGE_URI"
+            displayName: Build & Push Image
+            env:
+              AWS_ACCOUNT: $(AWS_ACCOUNT)
+              AWS_REGION: $(AWS_REGION)
+              ECR_REPO: $(ECR_REPO)
+              AWS_ACCESS_KEY_ID: $(AWS_ACCESS_KEY_ID)
+              AWS_SECRET_ACCESS_KEY: $(AWS_SECRET_ACCESS_KEY)
+              AWS_DEFAULT_REGION: $(AWS_REGION)
+
+          - script: |
+              echo "Preparar manifiestos"
+              sed -i "s#IMAGE_PLACEHOLDER#$(IMAGE_URI)#g" k8s/deployment.yaml
+              cat k8s/deployment.yaml
+            displayName: Inyectar imagen en manifiestos
+
+          - publish: k8s
+            artifact: manifests
+            displayName: Publicar manifiestos
+
+          - publish: target
+            artifact: jar
+            displayName: Publicar jar
